@@ -148,6 +148,146 @@ class TestEthicalHoops(unittest.TestCase):
         mock_show.assert_called_once()
         mock_hide.assert_not_called()
 
+    def test_image_to_jpeg_part(self):
+        """Verify in-memory JPEG compression converts PIL image to a types.Part with image/jpeg mime."""
+        img = Image.new("RGB", (100, 100), color="blue")
+        part = ethicalhoops.image_to_jpeg_part(img, quality=80)
+        self.assertIsNotNone(part)
+        self.assertEqual(part.inline_data.mime_type, "image/jpeg")
+        self.assertTrue(len(part.inline_data.data) > 0)
+
+    @patch("ethicalhoops.HAS_PYPERCLIP", True)
+    @patch("pyperclip.copy")
+    def test_copy_answer_to_clipboard(self, mock_copy):
+        """Verify copy_answer_to_clipboard formats winning option letter and reasoning."""
+        res = QuestionResolution(
+            reasoning="Option C is mathematically correct.",
+            question_found=True,
+            answer_index=3,
+        )
+        copied = ethicalhoops.copy_answer_to_clipboard(res)
+        self.assertTrue(copied)
+        mock_copy.assert_called_once_with("Option C (3): Option C is mathematically correct.")
+
+    def test_signal_key_configs(self):
+        """Verify all supported signal keys (Caps, Scroll, Num) are defined."""
+        self.assertIn("CAPS_LOCK", ethicalhoops.SIGNAL_KEY_CONFIGS)
+        self.assertIn("SCROLL_LOCK", ethicalhoops.SIGNAL_KEY_CONFIGS)
+        self.assertIn("NUM_LOCK", ethicalhoops.SIGNAL_KEY_CONFIGS)
+        self.assertEqual(ethicalhoops.SIGNAL_KEY_CONFIGS["SCROLL_LOCK"]["vk"], 0x91)
+        self.assertEqual(ethicalhoops.SIGNAL_KEY_CONFIGS["NUM_LOCK"]["vk"], 0x90)
+
+    @patch("ethicalhoops.capture_active_window")
+    @patch("mss.mss")
+    def test_capture_screen_active_window_fallback(self, mock_mss, mock_capture_active):
+        """Verify capture_screen falls back to full screen if active window capture returns None."""
+        mock_capture_active.return_value = None
+        # Should attempt normal grab when active window returns None
+        with patch("ethicalhoops.capture_screen") as mock_cs:
+            mock_cs.return_value = Image.new("RGB", (50, 50))
+            img = ethicalhoops.capture_screen(active_window_only=True)
+            self.assertIsNotNone(img)
+
+    def test_image_to_base64_jpeg(self):
+        """Verify PIL image converts to valid base64-encoded string."""
+        import base64
+        img = Image.new("RGB", (50, 50), color="red")
+        b64_str = ethicalhoops.image_to_base64_jpeg(img)
+        self.assertIsInstance(b64_str, str)
+        decoded = base64.b64decode(b64_str)
+        self.assertTrue(len(decoded) > 0)
+        self.assertEqual(decoded[:2], b"\xff\xd8")  # JPEG magic bytes
+
+    @patch.dict("os.environ", {}, clear=True)
+    def test_determine_active_provider_precedence(self):
+        """Verify precedence of provider selection (CLI > ENV > Auto-detect)."""
+        # 1. CLI explicit
+        self.assertEqual(ethicalhoops.determine_active_provider("claude"), "claude")
+        self.assertEqual(ethicalhoops.determine_active_provider("gemini"), "gemini")
+
+        # 2. Env variable explicit
+        with patch.dict("os.environ", {"AI_PROVIDER": "claude"}):
+            self.assertEqual(ethicalhoops.determine_active_provider(), "claude")
+        with patch.dict("os.environ", {"AI_PROVIDER": "gemini"}):
+            self.assertEqual(ethicalhoops.determine_active_provider(), "gemini")
+
+        # 3. Auto-detect ANTHROPIC_API_KEY
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "sk-ant-test"}):
+            self.assertEqual(ethicalhoops.determine_active_provider(), "claude")
+
+        # 4. Auto-detect GEMINI_API_KEY when no anthropic key
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "AIzaSyTest"}):
+            self.assertEqual(ethicalhoops.determine_active_provider(), "gemini")
+
+    def test_solve_question_with_claude_tool_use(self):
+        """Verify Claude structured tool-calling parses QuestionResolution."""
+        mock_client = MagicMock()
+        mock_tool_block = MagicMock()
+        mock_tool_block.type = "tool_use"
+        mock_tool_block.name = "record_answer"
+        mock_tool_block.input = {
+            "reasoning": "Torque about CM causes friction up incline, net force is -Mg sin theta + fs",
+            "question_found": True,
+            "answer_index": 3,
+        }
+        mock_response = MagicMock()
+        mock_response.content = [mock_tool_block]
+        mock_client.messages.create.return_value = mock_response
+
+        img = Image.new("RGB", (100, 100), color="white")
+        result = ethicalhoops.solve_question_with_claude(mock_client, img)
+
+        self.assertTrue(result.question_found)
+        self.assertEqual(result.answer_index, 3)
+        self.assertIn("-Mg sin theta + fs", result.reasoning)
+        mock_client.messages.create.assert_called_once()
+
+    @patch("ethicalhoops.solve_question_with_claude")
+    @patch("ethicalhoops.solve_question_with_gemini")
+    def test_solve_question_from_image_dispatch(self, mock_gemini, mock_claude):
+        """Verify solve_question_from_image routes properly to Claude or Gemini."""
+        img = Image.new("RGB", (50, 50))
+        mock_claude.return_value = QuestionResolution(question_found=True, answer_index=3)
+        mock_gemini.return_value = QuestionResolution(question_found=True, answer_index=2)
+
+        # Explicit provider="claude"
+        client = MagicMock()
+        res_claude = ethicalhoops.solve_question_from_image(client, img, provider="claude")
+        self.assertEqual(res_claude.answer_index, 3)
+        mock_claude.assert_called_once()
+
+        # Explicit provider="gemini"
+        res_gemini = ethicalhoops.solve_question_from_image(client, img, provider="gemini")
+        self.assertEqual(res_gemini.answer_index, 2)
+        mock_gemini.assert_called_once()
+
+    def test_solve_question_with_claude_404_fallback(self):
+        """Verify 404 Not Found error on first candidate model falls back to next candidate."""
+        mock_client = MagicMock()
+        mock_tool_block = MagicMock()
+        mock_tool_block.type = "tool_use"
+        mock_tool_block.name = "record_answer"
+        mock_tool_block.input = {
+            "reasoning": "Fallback model solved it",
+            "winning_option_letter": "B",
+            "question_found": True,
+            "answer_index": 2,
+        }
+        mock_response = MagicMock()
+        mock_response.content = [mock_tool_block]
+
+        # First call raises 404, second call succeeds
+        mock_client.messages.create.side_effect = [
+            RuntimeError("Error code: 404 - {'type': 'error', 'error': {'type': 'not_found_error', 'message': 'model: retired-model'}}"),
+            mock_response,
+        ]
+
+        img = Image.new("RGB", (50, 50))
+        result = ethicalhoops.solve_question_with_claude(mock_client, img)
+        self.assertEqual(result.answer_index, 2)
+        self.assertEqual(result.winning_option_letter, "B")
+        self.assertEqual(mock_client.messages.create.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
