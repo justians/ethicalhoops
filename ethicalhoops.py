@@ -23,10 +23,11 @@ import io
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import re
 import sys
 import threading
 import time
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from dotenv import load_dotenv
 
@@ -88,13 +89,15 @@ CLAUDE_MODELS_TO_TRY = list(
 )
 
 # Gemini Model Configuration (Google)
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-4-carbon")
 GEMINI_MODEL = MODEL_NAME
 
-# Candidate models to try in order if Google experiences 503 capacity spikes
+# Candidate models to try in order
 MODELS_TO_TRY = list(
     dict.fromkeys([
         MODEL_NAME,
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
         "gemini-3.8-flash",
@@ -109,9 +112,9 @@ if FLASH_SPEED_MODE == "normal":
     FLASH_OFF_DURATION = float(os.getenv("FLASH_OFF_DURATION", "0.35"))
     FLUTTER_DURATION = float(os.getenv("FLUTTER_DURATION", "0.08"))
 else:
-    # 'fast' mode: snappy ~1.3s total signaling time for option 5
+    # 'fast' mode: snappy ~1.5s total signaling time for option 5
     FLASH_ON_DURATION = float(os.getenv("FLASH_ON_DURATION", "0.12"))
-    FLASH_OFF_DURATION = float(os.getenv("FLASH_OFF_DURATION", "0.15"))
+    FLASH_OFF_DURATION = float(os.getenv("FLASH_OFF_DURATION", "0.22"))
     FLUTTER_DURATION = float(os.getenv("FLUTTER_DURATION", "0.06"))
 
 # Signaling Key: 'CAPS_LOCK', 'SCROLL_LOCK', or 'NUM_LOCK'
@@ -120,6 +123,10 @@ SIGNAL_KEY_NAME = os.getenv("SIGNAL_KEY", "CAPS_LOCK").upper()
 # Feature toggles
 ENABLE_CLIPBOARD = os.getenv("ENABLE_CLIPBOARD", "true").lower() in ("true", "1", "yes")
 ENABLE_TRAY = os.getenv("ENABLE_TRAY", "true").lower() in ("true", "1", "yes")
+
+# Reliability & Failover Settings
+API_TIMEOUT_SECONDS = max(3.0, float(os.getenv("API_TIMEOUT_SECONDS", "20.0")))
+ENABLE_PROVIDER_FAILOVER = os.getenv("ENABLE_PROVIDER_FAILOVER", "true").lower() in ("true", "1", "yes")
 
 # Windows Virtual-Key & Scan codes
 KEYEVENTF_EXTENDEDKEY = 0x0001
@@ -185,6 +192,28 @@ logger = logging.getLogger("ethicalhoops")
 # ==============================================================================
 # Structured Output Schema (with Chain-of-Thought Reasoning)
 # ==============================================================================
+_REASONING_ANSWER_PATTERN = re.compile(
+    r"(?:"
+    r"i\s+mislabeled[^.]*?(?:option|choice|answer\s+is)\s+([A-E])\b|"
+    r"(?:the\s+)?(?:correct\s+)?(?:answer|choice)\s+is\s+(?:option\s+|choice\s+)?([A-E])(?:\s*[\.\,\!\)]|$)|"
+    r"(?:which\s+is|this\s+matches|matches)\s+(?:option|choice)\s+([A-E])(?:\s*[\.\,\!\)]|$)|"
+    r"(?:^|[\.\;\!\n,]\s*|\bso\s+|\btherefore\s+|\bthus\s+)(?:option\s+|choice\s+)?([A-E])\s+is\s+the\s+(?:correct\s+)?(?:answer|choice)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _extract_reasoning_option_letter(reasoning: str) -> Optional[str]:
+    """
+    Extracts an explicit final option letter ('A'-'E') from reasoning text only when
+    unambiguously stated as the final conclusion or explicit self-correction.
+    """
+    if not reasoning:
+        return None
+    matches = [next(g for g in m.groups() if g) for m in _REASONING_ANSWER_PATTERN.finditer(reasoning)]
+    return matches[-1].upper() if matches else None
+
+
 class QuestionResolution(BaseModel):
     reasoning: str = Field(
         default="",
@@ -210,6 +239,24 @@ class QuestionResolution(BaseModel):
                     self.answer_index = computed_idx
         elif self.answer_index in (1, 2, 3, 4, 5) and not self.winning_option_letter:
             self.winning_option_letter = chr(ord("A") + self.answer_index - 1)
+
+        # Safeguard: if reasoning ends with an explicit self-correction/conclusion that
+        # contradicts a prematurely emitted answer_index/letter, trust the final reasoning.
+        if self.question_found and self.reasoning:
+            inferred_letter = _extract_reasoning_option_letter(self.reasoning)
+            if inferred_letter in ("A", "B", "C", "D", "E"):
+                inferred_idx = ord(inferred_letter) - ord("A") + 1
+                if self.answer_index != inferred_idx:
+                    logger.warning(
+                        "Reasoning conclusion (%s) contradicted premature answer %s (%d); auto-correcting to %s (%d).",
+                        inferred_letter,
+                        self.winning_option_letter or "?",
+                        self.answer_index,
+                        inferred_letter,
+                        inferred_idx,
+                    )
+                    self.winning_option_letter = inferred_letter
+                    self.answer_index = inferred_idx
 
 
 # ==============================================================================
@@ -324,14 +371,11 @@ def image_to_base64_jpeg(image: Image.Image, quality: int = 85) -> str:
 # Clipboard Integration
 # ==============================================================================
 def copy_answer_to_clipboard(result: QuestionResolution) -> bool:
-    """Copies the winning option letter and reasoning to the Windows clipboard."""
+    """Copies the winning option letter to the Windows clipboard."""
     if not result.question_found or result.answer_index < 1 or result.answer_index > 5:
         return False
 
-    letter = chr(ord("A") + result.answer_index - 1)
-    text = f"Option {letter} ({result.answer_index})"
-    if result.reasoning:
-        text += f": {result.reasoning}"
+    text = chr(ord("A") + result.answer_index - 1)
 
     # Try pyperclip
     if HAS_PYPERCLIP:
@@ -374,11 +418,21 @@ def copy_answer_to_clipboard(result: QuestionResolution) -> bool:
 # ==============================================================================
 # Multimodal Vision & Answer Resolution (Claude & Gemini)
 # ==============================================================================
+def has_provider_credentials(provider: str) -> bool:
+    """Returns True if the required SDK and API key for the given provider are available."""
+    prov = provider.strip().lower()
+    if prov in ("claude", "anthropic"):
+        return HAS_ANTHROPIC and bool(os.getenv("ANTHROPIC_API_KEY"))
+    if prov in ("gemini", "google"):
+        return bool(os.getenv("GEMINI_API_KEY"))
+    return False
+
+
 def update_claude_models_from_client(client: Any) -> None:
     """Discovers available models on this Anthropic account and prioritizes working models."""
     global CLAUDE_MODELS_TO_TRY, CLAUDE_MODEL
     try:
-        models_page = client.models.list(limit=20)
+        models_page = client.models.list(limit=20, timeout=min(5.0, API_TIMEOUT_SECONDS))
         available_ids = [m.id for m in models_page.data]
         if available_ids:
             sonnet_models = [m for m in available_ids if "sonnet" in m]
@@ -402,7 +456,7 @@ def update_claude_models_from_client(client: Any) -> None:
 
 
 def get_anthropic_client() -> Any:
-    """Initializes and returns the Anthropic Client."""
+    """Initializes and returns the Anthropic Client with explicit timeout."""
     if not HAS_ANTHROPIC:
         raise ImportError(
             "The 'anthropic' package is not installed. Run: pip install anthropic"
@@ -413,20 +467,29 @@ def get_anthropic_client() -> Any:
             "ANTHROPIC_API_KEY environment variable is not set. "
             "Please provide it in your environment or in a .env file."
         )
-    client = anthropic.Anthropic(api_key=api_key)
+    # Use max_retries=0 so our own timeout/model/provider failover logic controls latency
+    client = anthropic.Anthropic(
+        api_key=api_key,
+        timeout=API_TIMEOUT_SECONDS,
+        max_retries=0,
+    )
     update_claude_models_from_client(client)
     return client
 
 
 def get_genai_client() -> genai.Client:
-    """Initializes and returns the official google-genai Client."""
+    """Initializes and returns the official google-genai Client with explicit timeout."""
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise ValueError(
             "GEMINI_API_KEY environment variable is not set. "
             "Please provide it in your environment or in a .env file."
         )
-    return genai.Client(api_key=api_key)
+    http_options = types.HttpOptions(
+        timeout=int(API_TIMEOUT_SECONDS * 1000),
+        retry_options=types.HttpRetryOptions(attempts=1),
+    )
+    return genai.Client(api_key=api_key, http_options=http_options)
 
 
 def determine_active_provider(cli_provider: Optional[str] = None) -> str:
@@ -502,10 +565,68 @@ def get_solver_prompts(cursor_pos: Optional[Tuple[int, int]] = None) -> Tuple[st
     return system_instruction, user_prompt
 
 
+def _classify_api_error(exc: Exception) -> Tuple[bool, bool]:
+    """
+    Classifies an API exception into (is_retryable_with_next_model, is_timeout_or_network).
+    Helps prevent wedging on flaky Wi-Fi while still cascading on 404/429/503/529.
+    """
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return (False, True)
+
+    if HAS_ANTHROPIC:
+        timeout_cls = getattr(anthropic, "APITimeoutError", None)
+        conn_cls = getattr(anthropic, "APIConnectionError", None)
+        if timeout_cls and isinstance(exc, timeout_cls):
+            return (False, True)
+        if conn_cls and isinstance(exc, conn_cls):
+            return (False, True)
+
+    err_str = str(exc).lower()
+    network_markers = (
+        "timeout",
+        "timed out",
+        "readtimeout",
+        "connecttimeout",
+        "connection",
+        "connecterror",
+        "remoteprotocolerror",
+        "network",
+        "name resolution",
+        "getaddrinfo",
+        "eof",
+        "reset by peer",
+    )
+    if any(marker in err_str for marker in network_markers):
+        return (False, True)
+
+    retryable_markers = (
+        "404",
+        "not_found",
+        "not found",
+        "529",
+        "503",
+        "502",
+        "504",
+        "500",
+        "429",
+        "unavailable",
+        "overloaded",
+        "rate_limit",
+        "resource_exhausted",
+        "internal_server_error",
+        "did not return a valid answer tool call",
+    )
+    if any(marker in err_str for marker in retryable_markers):
+        return (True, False)
+
+    return (False, False)
+
+
 def solve_question_with_claude(
     client: Any,
     image: Image.Image,
     cursor_pos: Optional[Tuple[int, int]] = None,
+    models: Optional[Sequence[str]] = None,
 ) -> QuestionResolution:
     """Passes compressed screenshot to Anthropic Claude vision model with structured output."""
     system_instruction, user_prompt = get_solver_prompts(cursor_pos=cursor_pos)
@@ -521,70 +642,138 @@ def solve_question_with_claude(
     ]
 
     last_error: Optional[Exception] = None
+    deadline = time.monotonic() + max(API_TIMEOUT_SECONDS * 1.5, API_TIMEOUT_SECONDS + 5.0)
+    did_quick_network_retry = False
 
-    for model_name in CLAUDE_MODELS_TO_TRY:
+    def _call_claude_model(model_name: str) -> Any:
+        messages_payload = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": base64_image,
+                        },
+                    },
+                    {
+                        "type": "text",
+                        "text": user_prompt + "\nRecord your verified result using the record_answer tool.",
+                    },
+                ],
+            }
+        ]
+        # Use tool_choice="auto" for universal compatibility across all Claude models (including Sonnet 5-5)
         try:
-            logger.info("Querying Claude vision model: %s...", model_name)
-            messages_payload = [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": "image/jpeg",
-                                "data": base64_image,
-                            },
-                        },
-                        {
-                            "type": "text",
-                            "text": user_prompt + "\nRecord your verified result using the record_answer tool.",
-                        },
-                    ],
-                }
-            ]
-
-            # Use tool_choice="auto" for universal compatibility across all Claude models (including Sonnet 5-5)
-            try:
-                response = client.messages.create(
+            return client.messages.create(
+                model=model_name,
+                max_tokens=4096,
+                system=system_instruction,
+                messages=messages_payload,
+                tools=tools,
+                tool_choice={"type": "auto"},
+            )
+        except Exception as tool_exc:
+            if "tool_choice" in str(tool_exc).lower():
+                logger.debug("Model %s rejected tool_choice, retrying without tool_choice: %s", model_name, tool_exc)
+                return client.messages.create(
                     model=model_name,
-                    max_tokens=1024,
+                    max_tokens=4096,
                     system=system_instruction,
                     messages=messages_payload,
                     tools=tools,
-                    tool_choice={"type": "auto"},
                 )
-            except Exception as tool_exc:
-                if "tool_choice" in str(tool_exc).lower():
-                    logger.debug("Model %s rejected tool_choice, retrying without tool_choice: %s", model_name, tool_exc)
-                    response = client.messages.create(
-                        model=model_name,
-                        max_tokens=1024,
-                        system=system_instruction,
-                        messages=messages_payload,
-                        tools=tools,
-                    )
-                else:
-                    raise tool_exc
+            raise tool_exc
 
-            # Look for structured tool call block
-            for block in response.content:
-                if getattr(block, "type", None) == "tool_use" and getattr(block, "name", None) == "record_answer":
-                    return QuestionResolution.model_validate(block.input)
+    def _parse_claude_response(model_name: str, response: Any) -> QuestionResolution:
+        text_blocks = [
+            block.text.strip()
+            for block in response.content
+            if getattr(block, "type", None) == "text" and getattr(block, "text", None)
+        ]
+        pre_tool_text = "\n".join(text_blocks).strip()
 
-            # Fallback in case model replied with text block containing JSON
-            for block in response.content:
-                if getattr(block, "type", None) == "text" and block.text:
+        for block in response.content:
+            if getattr(block, "type", None) == "tool_use" and getattr(block, "name", None) == "record_answer":
+                payload = dict(block.input) if isinstance(block.input, dict) else block.input
+                if isinstance(payload, dict) and not payload.get("reasoning") and pre_tool_text:
+                    payload["reasoning"] = pre_tool_text
+                return QuestionResolution.model_validate(payload)
+
+        for text in text_blocks:
+            try:
+                return QuestionResolution.model_validate_json(text)
+            except Exception:
+                # Extract embedded JSON block if wrapped in prose/markdown fences
+                json_match = re.search(r"\{.*\}", text, re.DOTALL)
+                if json_match:
                     try:
-                        return QuestionResolution.model_validate_json(block.text)
+                        return QuestionResolution.model_validate_json(json_match.group(0))
                     except Exception:
                         pass
 
-            raise ValueError(f"Claude model {model_name} did not return a valid answer tool call.")
+        # Last-resort extraction if Claude answered in plain text without invoking tool_use
+        if pre_tool_text:
+            inferred_letter = _extract_reasoning_option_letter(pre_tool_text)
+            if inferred_letter in ("A", "B", "C", "D", "E"):
+                inferred_idx = ord(inferred_letter) - ord("A") + 1
+                logger.warning(
+                    "Claude model %s omitted tool_use block; extracted option %s (%d) from text response.",
+                    model_name,
+                    inferred_letter,
+                    inferred_idx,
+                )
+                return QuestionResolution(
+                    reasoning=pre_tool_text,
+                    winning_option_letter=inferred_letter,
+                    question_found=True,
+                    answer_index=inferred_idx,
+                )
+            logger.debug("Claude %s non-tool text response could not be parsed: %s", model_name, pre_tool_text[:200])
+
+        block_types = [getattr(b, "type", type(b).__name__) for b in response.content]
+        stop_reason = getattr(response, "stop_reason", "unknown")
+        logger.warning(
+            "Claude %s omitted record_answer tool_use (stop_reason=%s, blocks=%s).",
+            model_name,
+            stop_reason,
+            block_types,
+        )
+        raise ValueError(f"Claude model {model_name} did not return a valid answer tool call.")
+
+    candidate_models = list(models) if models is not None else CLAUDE_MODELS_TO_TRY
+    for model_name in candidate_models:
+        if last_error is not None and time.monotonic() >= deadline:
+            logger.warning("Claude time budget (%.1fs) reached; stopping further model fallbacks.", API_TIMEOUT_SECONDS * 1.5)
+            break
+
+        attempt_start = time.monotonic()
+        try:
+            logger.info("Querying Claude vision model: %s...", model_name)
+            response = _call_claude_model(model_name)
+            return _parse_claude_response(model_name, response)
         except Exception as exc:
-            err_str = str(exc).lower()
-            if any(code in err_str for code in ["404", "not_found", "not found", "529", "503", "429", "overloaded", "rate_limit"]):
+            elapsed = time.monotonic() - attempt_start
+            is_retryable_model, is_network = _classify_api_error(exc)
+
+            if is_network:
+                last_error = exc
+                # Retry once quickly only if it failed fast (brief Wi-Fi hiccup) and we still have budget
+                if not did_quick_network_retry and elapsed < min(4.0, API_TIMEOUT_SECONDS * 0.5) and time.monotonic() < deadline:
+                    did_quick_network_retry = True
+                    logger.warning("Transient network error on %s (%s). Retrying once...", model_name, exc)
+                    time.sleep(0.3)
+                    try:
+                        response = _call_claude_model(model_name)
+                        return _parse_claude_response(model_name, response)
+                    except Exception as retry_exc:
+                        last_error = retry_exc
+                logger.warning("Claude network/timeout failure (%s); aborting Claude cascade to avoid lock hang.", last_error)
+                raise last_error
+
+            if is_retryable_model:
                 logger.warning(
                     "Claude model %s returned availability/capacity error: %s. Trying fallback model...",
                     model_name,
@@ -603,6 +792,7 @@ def solve_question_with_gemini(
     client: Any,
     image: Image.Image,
     cursor_pos: Optional[Tuple[int, int]] = None,
+    models: Optional[Sequence[str]] = None,
 ) -> QuestionResolution:
     """Passes compressed screenshot to Gemini vision models with structured output."""
     system_instruction, user_prompt = get_solver_prompts(cursor_pos=cursor_pos)
@@ -616,26 +806,53 @@ def solve_question_with_gemini(
     )
 
     last_error: Optional[Exception] = None
+    deadline = time.monotonic() + max(API_TIMEOUT_SECONDS * 1.5, API_TIMEOUT_SECONDS + 5.0)
+    did_quick_network_retry = False
 
-    for model_name in GEMINI_MODELS_TO_TRY:
+    def _call_gemini_model(model_name: str) -> Any:
+        return client.models.generate_content(
+            model=model_name,
+            contents=[image_part, user_prompt],
+            config=config,
+        )
+
+    def _parse_gemini_response(model_name: str, response: Any) -> QuestionResolution:
+        if response.parsed is not None and isinstance(response.parsed, QuestionResolution):
+            return response.parsed
+        if response.text:
+            return QuestionResolution.model_validate_json(response.text)
+        raise ValueError(f"Model {model_name} returned an empty or unparseable response.")
+
+    candidate_models = list(models) if models is not None else GEMINI_MODELS_TO_TRY
+    for model_name in candidate_models:
+        if last_error is not None and time.monotonic() >= deadline:
+            logger.warning("Gemini time budget (%.1fs) reached; stopping further model fallbacks.", API_TIMEOUT_SECONDS * 1.5)
+            break
+
+        attempt_start = time.monotonic()
         try:
             logger.info("Querying Gemini vision model: %s...", model_name)
-            response = client.models.generate_content(
-                model=model_name,
-                contents=[image_part, user_prompt],
-                config=config,
-            )
-
-            if response.parsed is not None and isinstance(response.parsed, QuestionResolution):
-                return response.parsed
-
-            if response.text:
-                return QuestionResolution.model_validate_json(response.text)
-
-            raise ValueError(f"Model {model_name} returned an empty or unparseable response.")
+            response = _call_gemini_model(model_name)
+            return _parse_gemini_response(model_name, response)
         except Exception as exc:
-            err_str = str(exc)
-            if "503" in err_str or "UNAVAILABLE" in err_str or "404" in err_str:
+            elapsed = time.monotonic() - attempt_start
+            is_retryable_model, is_network = _classify_api_error(exc)
+
+            if is_network:
+                last_error = exc
+                if not did_quick_network_retry and elapsed < min(4.0, API_TIMEOUT_SECONDS * 0.5) and time.monotonic() < deadline:
+                    did_quick_network_retry = True
+                    logger.warning("Transient Gemini network error on %s (%s). Retrying once...", model_name, exc)
+                    time.sleep(0.3)
+                    try:
+                        response = _call_gemini_model(model_name)
+                        return _parse_gemini_response(model_name, response)
+                    except Exception as retry_exc:
+                        last_error = retry_exc
+                logger.warning("Gemini network/timeout failure (%s); aborting Gemini cascade to avoid lock hang.", last_error)
+                raise last_error
+
+            if is_retryable_model:
                 logger.warning(
                     "Model %s returned temporary capacity/availability error: %s. Trying fallback model...",
                     model_name,
@@ -655,6 +872,7 @@ def solve_question_from_image(
     image: Image.Image,
     cursor_pos: Optional[Tuple[int, int]] = None,
     provider: Optional[str] = None,
+    models: Optional[Sequence[str]] = None,
 ) -> QuestionResolution:
     """
     Passes compressed screenshot to AI vision models with structured output.
@@ -669,8 +887,8 @@ def solve_question_from_image(
         is_claude = True
 
     if is_claude:
-        return solve_question_with_claude(client, image, cursor_pos=cursor_pos)
-    return solve_question_with_gemini(client, image, cursor_pos=cursor_pos)
+        return solve_question_with_claude(client, image, cursor_pos=cursor_pos, models=models)
+    return solve_question_with_gemini(client, image, cursor_pos=cursor_pos, models=models)
 
 
 # ==============================================================================
@@ -924,6 +1142,7 @@ def process_screen_and_signal(
     client: Optional[Any] = None,
     active_window_only: bool = False,
     provider: Optional[str] = None,
+    fallback_client: Optional[Any] = None,
 ) -> None:
     """Full execution pipeline: capture screen -> resolve answer -> copy to clipboard -> flash LED."""
     mode_name = "focused window" if active_window_only else "full screen"
@@ -941,35 +1160,107 @@ def process_screen_and_signal(
         return
 
     active_prov = provider
-    if client is None:
-        try:
-            active_prov, client = get_active_client(provider)
-        except Exception as exc:
-            logger.error("Failed to initialize AI client: %s", exc)
-            flash_error_flutter()
-            return
-    elif not active_prov:
+    if client is not None and not active_prov:
         if (HAS_ANTHROPIC and isinstance(client, anthropic.Anthropic)) or (
             hasattr(client, "messages") and not hasattr(client, "models")
         ):
             active_prov = "claude"
         else:
             active_prov = "gemini"
+    elif not active_prov:
+        active_prov = determine_active_provider(provider)
 
+    secondary_prov = "gemini" if active_prov == "claude" else "claude"
+    can_failover = ENABLE_PROVIDER_FAILOVER and (
+        fallback_client is not None or has_provider_credentials(secondary_prov)
+    )
+
+    clients_by_provider: Dict[str, Any] = {}
+    if client is not None:
+        clients_by_provider[active_prov] = client
+    if fallback_client is not None:
+        clients_by_provider[secondary_prov] = fallback_client
+
+    def _get_models_for_provider(prov: str) -> List[str]:
+        if prov == "claude":
+            return list(CLAUDE_MODELS_TO_TRY) if CLAUDE_MODELS_TO_TRY else [CLAUDE_MODEL]
+        return list(GEMINI_MODELS_TO_TRY) if GEMINI_MODELS_TO_TRY else [GEMINI_MODEL]
+
+    # Build tiered execution plan:
+    # - When primary is Gemini: Gemini[0] -> Claude[0] -> Claude[1:] -> Gemini[1:]
+    # - When primary is Claude: Claude[0] -> Gemini[0] -> Claude[1:] -> Gemini[1:]
+    # Without failover: Primary (full list in one pass)
+    stages: List[Tuple[str, Optional[List[str]]]] = []
+    if can_failover:
+        claude_models = _get_models_for_provider("claude")
+        gemini_models = _get_models_for_provider("gemini")
+        if active_prov == "gemini":
+            if gemini_models:
+                stages.append(("gemini", [gemini_models[0]]))
+            if claude_models:
+                stages.append(("claude", [claude_models[0]]))
+            if len(claude_models) > 1:
+                stages.append(("claude", claude_models[1:]))
+            if len(gemini_models) > 1:
+                stages.append(("gemini", gemini_models[1:]))
+        else:
+            if claude_models:
+                stages.append(("claude", [claude_models[0]]))
+            if gemini_models:
+                stages.append(("gemini", [gemini_models[0]]))
+            if len(claude_models) > 1:
+                stages.append(("claude", claude_models[1:]))
+            if len(gemini_models) > 1:
+                stages.append(("gemini", gemini_models[1:]))
+    else:
+        stages.append((active_prov, None))
+
+    result: Optional[QuestionResolution] = None
     prov_display = "Claude" if active_prov == "claude" else "Gemini"
+    skip_provider: Dict[str, bool] = {"claude": False, "gemini": False}
+
     logger.info("Screen captured (%dx%d). Processing with %s...", image.width, image.height, prov_display)
 
-    try:
-        result = solve_question_from_image(client, image, cursor_pos=cursor_pos, provider=active_prov)
-    except Exception as exc:
-        logger.error("Failed to resolve question via %s API: %s", prov_display, exc)
+    for idx, (stage_prov, stage_models) in enumerate(stages):
+        if skip_provider.get(stage_prov, False):
+            continue
+
+        stage_display = "Claude" if stage_prov == "claude" else "Gemini"
+        if idx > 0:
+            model_preview = ", ".join(stage_models[:3]) if stage_models else "fallback"
+            logger.warning("Failing over to %s (%s)...", stage_display, model_preview)
+
+        try:
+            stage_client = clients_by_provider.get(stage_prov)
+            if stage_client is None:
+                _, stage_client = get_active_client(stage_prov)
+                clients_by_provider[stage_prov] = stage_client
+
+            solve_kwargs: Dict[str, Any] = {
+                "cursor_pos": cursor_pos,
+                "provider": stage_prov,
+            }
+            if stage_models is not None:
+                solve_kwargs["models"] = stage_models
+
+            result = solve_question_from_image(stage_client, image, **solve_kwargs)
+            prov_display = stage_display
+            break
+        except Exception as exc:
+            logger.error("Failed to resolve question via %s API: %s", stage_display, exc)
+            _, is_network = _classify_api_error(exc)
+            if is_network:
+                skip_provider[stage_prov] = True
+
+    if result is None:
         flash_error_flutter()
         return
 
     logger.info(
-        "%s response: question_found=%s, answer_index=%d, reasoning=%s",
+        "%s response: question_found=%s, letter=%s, answer_index=%d, reasoning=%s",
         prov_display,
         result.question_found,
+        result.winning_option_letter or "?",
         result.answer_index,
         result.reasoning or "N/A",
     )
@@ -997,7 +1288,7 @@ def process_screen_and_signal(
 # ==============================================================================
 def main() -> None:
     global ACTIVE_SIGNAL_KEY, FLASH_ON_DURATION, FLASH_OFF_DURATION, FLUTTER_DURATION, ENABLE_CLIPBOARD
-    global CLAUDE_MODEL, MODEL_NAME, GEMINI_MODEL, AI_PROVIDER
+    global CLAUDE_MODEL, MODEL_NAME, GEMINI_MODEL, AI_PROVIDER, API_TIMEOUT_SECONDS, ENABLE_PROVIDER_FAILOVER
 
     parser = argparse.ArgumentParser(
         description="EthicalHoops: High-performance silent screen question solver with hardware LED signaling."
@@ -1069,6 +1360,17 @@ def main() -> None:
         help="Disable automatic clipboard copying of the winning option.",
     )
     parser.add_argument(
+        "--timeout",
+        type=float,
+        metavar="SECONDS",
+        help="API request timeout in seconds (default: 20.0).",
+    )
+    parser.add_argument(
+        "--no-failover",
+        action="store_true",
+        help="Disable automatic cross-provider failover between Claude and Gemini.",
+    )
+    parser.add_argument(
         "--no-tray",
         action="store_true",
         help="Disable system tray icon.",
@@ -1093,15 +1395,17 @@ def main() -> None:
 
     if args.claude_model:
         CLAUDE_MODEL = args.claude_model
-        if args.claude_model not in CLAUDE_MODELS_TO_TRY:
-            CLAUDE_MODELS_TO_TRY.insert(0, args.claude_model)
+        if args.claude_model in CLAUDE_MODELS_TO_TRY:
+            CLAUDE_MODELS_TO_TRY.remove(args.claude_model)
+        CLAUDE_MODELS_TO_TRY.insert(0, args.claude_model)
 
     if args.gemini_model:
         MODEL_NAME = args.gemini_model
         GEMINI_MODEL = args.gemini_model
-        if args.gemini_model not in GEMINI_MODELS_TO_TRY:
-            GEMINI_MODELS_TO_TRY.insert(0, args.gemini_model)
-            MODELS_TO_TRY.insert(0, args.gemini_model)
+        for model_list in (GEMINI_MODELS_TO_TRY, MODELS_TO_TRY):
+            if args.gemini_model in model_list:
+                model_list.remove(args.gemini_model)
+            model_list.insert(0, args.gemini_model)
 
     active_provider = determine_active_provider(args.provider)
 
@@ -1116,11 +1420,17 @@ def main() -> None:
             FLUTTER_DURATION = 0.08
         else:
             FLASH_ON_DURATION = 0.12
-            FLASH_OFF_DURATION = 0.15
+            FLASH_OFF_DURATION = 0.22
             FLUTTER_DURATION = 0.06
 
     if args.no_clipboard:
         ENABLE_CLIPBOARD = False
+
+    if args.timeout is not None:
+        API_TIMEOUT_SECONDS = max(3.0, float(args.timeout))
+
+    if args.no_failover:
+        ENABLE_PROVIDER_FAILOVER = False
 
     # Diagnostic modes
     if args.test_flash is not None:
@@ -1146,6 +1456,42 @@ def main() -> None:
         process_screen_and_signal(active_window_only=args.active_window, provider=active_provider)
         print("Execution finished.")
         return
+
+    # Initialize persistent warm primary & optional failover clients before printing banner
+    persistent_client: Optional[Any] = None
+    if active_provider == "claude":
+        if os.getenv("ANTHROPIC_API_KEY"):
+            try:
+                persistent_client = get_anthropic_client()
+                logger.info("Persistent warm Anthropic Claude API client initialized (%s).", CLAUDE_MODEL)
+            except Exception as exc:
+                logger.warning("Could not initialize persistent Claude client: %s", exc)
+        else:
+            logger.warning(
+                "ANTHROPIC_API_KEY is not set in environment or .env! "
+                "Questions will fail until an API key is provided, or switch to Gemini."
+            )
+    else:
+        if os.getenv("GEMINI_API_KEY"):
+            try:
+                persistent_client = get_genai_client()
+                logger.info("Persistent warm Gemini API client initialized (%s).", MODEL_NAME)
+            except Exception as exc:
+                logger.warning("Could not initialize persistent Gemini client: %s", exc)
+        else:
+            logger.warning(
+                "GEMINI_API_KEY is not set in environment or .env! "
+                "Questions will fail until an API key is provided."
+            )
+
+    secondary_provider = "gemini" if active_provider == "claude" else "claude"
+    persistent_fallback_client: Optional[Any] = None
+    if ENABLE_PROVIDER_FAILOVER and has_provider_credentials(secondary_provider):
+        try:
+            _, persistent_fallback_client = get_active_client(secondary_provider)
+            logger.info("Persistent warm %s failover client initialized.", secondary_provider.upper())
+        except Exception as exc:
+            logger.debug("Could not pre-initialize %s failover client: %s", secondary_provider, exc)
 
     # Background hotkey listener mode
     print("=" * 60)
@@ -1174,11 +1520,21 @@ def main() -> None:
     if active_provider == "claude":
         print(f" - Primary model        : {CLAUDE_MODEL}")
         if len(CLAUDE_MODELS_TO_TRY) > 1:
-            print(f" - Fallback models      : {', '.join(CLAUDE_MODELS_TO_TRY[1:])}")
+            print(f" - Fallback models      : {', '.join(CLAUDE_MODELS_TO_TRY[1:4])}")
     else:
         print(f" - Primary model        : {MODEL_NAME}")
         if len(GEMINI_MODELS_TO_TRY) > 1:
-            print(f" - Fallback models      : {', '.join(GEMINI_MODELS_TO_TRY[1:])}")
+            print(f" - Fallback models      : {', '.join(GEMINI_MODELS_TO_TRY[1:4])}")
+    if ENABLE_PROVIDER_FAILOVER and has_provider_credentials(secondary_provider):
+        if active_provider == "gemini":
+            print(f" - Failover order       : {GEMINI_MODEL} -> {CLAUDE_MODEL} -> other Claude -> other Gemini")
+        else:
+            print(f" - Failover order       : {CLAUDE_MODEL} -> {GEMINI_MODEL} -> other Claude -> other Gemini")
+    elif ENABLE_PROVIDER_FAILOVER:
+        print(" - Cross-failover       : STANDBY (no secondary API key configured)")
+    else:
+        print(" - Cross-failover       : DISABLED")
+    print(f" - API timeout          : {API_TIMEOUT_SECONDS:.0f}s")
     print(f" - Signaling LED        : {ACTIVE_SIGNAL_KEY['name']}")
     print(f" - Flash cadence        : {FLASH_SPEED_MODE.upper()} ({FLASH_ON_DURATION}s / {FLASH_OFF_DURATION}s)")
     print(f" - Clipboard sync       : {'ENABLED' if ENABLE_CLIPBOARD else 'DISABLED'}")
@@ -1187,33 +1543,6 @@ def main() -> None:
     print(">> Press [Enter] to hide this window (it will stay running silently).")
     print(f">> Press {HIDE_HOTKEY} at any time to unhide or re-hide.")
     print("-" * 60)
-
-    # Initialize persistent warm client
-    persistent_client: Optional[Any] = None
-    if active_provider == "claude":
-        if os.getenv("ANTHROPIC_API_KEY"):
-            try:
-                persistent_client = get_anthropic_client()
-                logger.info("Persistent warm Anthropic Claude API client initialized (%s).", CLAUDE_MODEL)
-            except Exception as exc:
-                logger.warning("Could not initialize persistent Claude client: %s", exc)
-        else:
-            logger.warning(
-                "ANTHROPIC_API_KEY is not set in environment or .env! "
-                "Questions will fail until an Anthropic API key is provided, or switch to Gemini."
-            )
-    else:
-        if os.getenv("GEMINI_API_KEY"):
-            try:
-                persistent_client = get_genai_client()
-                logger.info("Persistent warm Gemini API client initialized (%s).", MODEL_NAME)
-            except Exception as exc:
-                logger.warning("Could not initialize persistent Gemini client: %s", exc)
-        else:
-            logger.warning(
-                "GEMINI_API_KEY is not set in environment or .env! "
-                "Questions will fail until an API key is provided."
-            )
 
     # Event used to signal clean shutdown
     stop_event = threading.Event()
@@ -1257,6 +1586,7 @@ def main() -> None:
                     client=persistent_client,
                     active_window_only=active_window_only,
                     provider=active_provider,
+                    fallback_client=persistent_fallback_client,
                 )
             except Exception as exc:
                 logger.error("Unhandled exception in worker thread: %s", exc, exc_info=True)
