@@ -538,7 +538,8 @@ def get_solver_prompts(cursor_pos: Optional[Tuple[int, int]] = None) -> Tuple[st
     system_instruction = (
         "You are an elite academic and engineering exam assistant. Solve multiple-choice questions with rigorous accuracy.\n"
         "Key domain guidelines:\n"
-        "- Units & Conversions: Carefully cancel units and verify powers (e.g. m^2 vs cm^2, prefixes k, M, G, m, u, n).\n"
+        "- Units & Conversions: Carefully cancel units, verify powers (e.g. m^2 vs cm^2, prefixes k, M, G, m, u, n), "
+        "and pay close attention to whether the prompt asks for standard derived SI units (such as N, J, W) versus fundamental SI base units (kg, m, s).\n"
         "- Dimensional Analysis: Express quantities in fundamental dimensions [M, L, T, etc.] and verify exponent balance.\n"
         "- MATLAB: Strictly simulate code logic. Remember MATLAB arrays use 1-based indexing (not 0-based), "
         "distinguish between element-wise operators (.*, ./, .^) and matrix operators (*, /, ^), "
@@ -1495,21 +1496,6 @@ def main() -> None:
 
     # Background hotkey listener mode
     print("=" * 60)
-    print("""
-        ⣠⣤⣤⣤⡤⢤⣤⣤⣤⣤⣤⣄⣀⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀
-⠀⠀⠀⠀⠀⣠⣿⡿⣟⠯⡒⢯⣽⣓⣒⢾⣯⣭⣿⣿⠿⠭⠭⣯⣷⣦⡀⠀⠀⠀
-⠀⠀⠀⠀⣰⣿⣯⣞⣕⣽⠾⠿⠿⠿⢿⣏⣿⣿⣿⡗⣽⣿⣿⣷⡝⣿⣿⡆⠀⠀
-⠀⠀⠀⣀⣛⠛⢿⣛⢝⢁⣀⣀⣀⠓⠶⠈⣿⣿⡿⠗⠉⠁⢀⣀⣹⣛⣛⣳⢄⠀
-⠀⡔⡾⢁⣴⡆⢦⣬⣙⣛⣋⣤⣿⣿⣷⣾⣿⣿⣿⡆⢿⣿⡟⠻⠛⡉⣍⣲⢱⠁
-⠀⣇⣇⢸⣉⡀⢦⣌⡙⠻⠿⣯⣭⣥⠡⡤⠿⢿⣿⣿⡆⠉⡻⢿⣿⠇⢻⣟⠼⠀
-⠀⠈⠪⣴⣿⣧⡀⢉⠛⠘⢶⣦⣬⠉⣀⠓⠿⠿⠯⢉⣴⠿⠿⠓⡁⡄⠀⣿⠃⠀
-⠀⠀⠀⠙⣿⣿⣷⣌⠻⢠⣤⣀⠉⠐⠛⠿⠿⠰⠶⠦⠰⠶⠇⠘⠃⠁⠀⣿⠀⠀
-⠀⠀⠀⠀⠘⢿⣿⣿⣷⣌⠻⢿⠇⣼⣶⣦⡄⣄⣀⡀⢀⡀⢀⡀⡀⠀⢠⣿⠀⠀
-⠀⠀⠀⠀⠀⠀⠙⠯⣛⠭⣻⠶⣬⣉⣛⠛⠃⠿⠿⠃⠿⠃⠚⣀⣁⣤⣾⣿⡀⠀
-⠀⠀⠀⠀⠀⠀⠀⠀⠀⠙⠒⠯⣶⣋⡽⢛⣿⣯⣿⣭⣭⡿⢿⣿⣻⣾⢟⣿⡇⠀
-⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠛⠿⠿⣶⣾⣿⣿⣿⣭⣭⣭⣶⣿⡿⠁⠀
-⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠙⠛⠛⠛⠛⠋⠁⠀⠀⠀
-            """)
     print("=" * 60)
     print("EthicalHoops Pro is running in the background.")
     print(f" - Full screen solve   : {TRIGGER_HOTKEY}")
